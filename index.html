@@ -77,6 +77,52 @@ function saveBest() {
 }
 reset();
 
+// ---------- 进度存档（退出保存、回来恢复） ----------
+const SAVE_KEY = 'yeshou_save';
+function saveProgress() {
+  try {
+    if (!state || state.mode !== 'playing') return;
+    wx.setStorageSync(SAVE_KEY, {
+      coins: state.coins, lives: state.lives, wave: state.wave, score: state.score,
+      summonCost: state.summonCost, summonCount: state.summonCount,
+      speed: state.speed, waveActive: state.waveActive,
+      skillClearCd: state.skillClearCd, skillFreezeCd: state.skillFreezeCd,
+      grid: state.grid.map(g => g ? { type: g.type, level: g.level } : null),
+    });
+  } catch (e) {}
+}
+function clearSave() { try { localStorage.removeItem(SAVE_KEY); } catch (e) {} }
+function restoreProgress() {
+  try {
+    const s = wx.getStorageSync(SAVE_KEY);
+    if (!s || !Array.isArray(s.grid) || s.grid.length !== GRID_COLS * GRID_ROWS) return;
+    const num = v => typeof v === 'number' && isFinite(v);
+    if (![s.coins, s.lives, s.wave, s.score, s.summonCost, s.summonCount].every(num)) return;
+    if (s.lives <= 0) { clearSave(); return; }
+    const grid = s.grid.map(g => {
+      if (!g) return null;
+      if (!num(g.type) || !num(g.level) || g.type < 0 || g.type >= TYPES.length || g.level < 1 || g.level > 5) throw 0;
+      return { type: g.type, level: g.level, cd: 0 };
+    });
+    if (!grid.some(Boolean) && s.wave === 0 && s.score === 0) return; // 空局不恢复，走正常菜单
+    state.coins = s.coins; state.lives = s.lives; state.score = s.score;
+    state.summonCost = s.summonCost; state.summonCount = s.summonCount;
+    state.speed = s.speed === 2 ? 2 : 1;
+    state.skillClearCd = num(s.skillClearCd) ? Math.max(0, s.skillClearCd) : 0;
+    state.skillFreezeCd = num(s.skillFreezeCd) ? Math.max(0, s.skillFreezeCd) : 0;
+    // 退出时正在打的那一波重打：波次退回一波，敌人/子弹清空，处于可开波状态
+    state.wave = s.waveActive ? Math.max(0, s.wave - 1) : s.wave;
+    state.grid = grid;
+    state.enemies = []; state.bullets = []; state.particles = []; state.floaters = [];
+    state.spawning = 0; state.waveActive = false; state.paused = false; state.drag = null;
+    state.mode = 'playing';
+    toast('已恢复上次进度');
+  } catch (e) { clearSave(); }
+}
+restoreProgress();
+addEventListener('pagehide', saveProgress);
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveProgress(); });
+
 function toast(msg) { state.toast = msg; state.toastUntil = state.time + 1.6; }
 function cellCenter(i) {
   const c = i % GRID_COLS, r = Math.floor(i / GRID_COLS);
@@ -103,6 +149,7 @@ function summon() {
   burst(p.x, p.y, TYPES[type].color, 10);
   floater(p.x, p.y - CELL / 2, TYPES[type].name);
   vibrate();
+  saveProgress();
 }
 function startWave() {
   if (state.waveActive || state.mode !== 'playing') return;
@@ -165,8 +212,11 @@ function useFreezeSkill() {
 }
 
 // ---------- 更新 ----------
+let saveTimer = 0;
 function update(dt) {
   if (state.mode !== 'playing' || state.paused) return;
+  saveTimer += dt;
+  if (saveTimer > 2) { saveTimer = 0; saveProgress(); }
   dt *= state.speed;
   state.time += dt;
   state.skillClearCd = Math.max(0, state.skillClearCd - dt);
@@ -182,6 +232,7 @@ function update(dt) {
     state.coins += bonus;
     toast('守住啦！奖励 ' + bonus + '⭐');
     saveBest();
+    saveProgress();
     if (state.autoWave) setTimeoutSafe(startWave, 900);
   }
 
@@ -195,7 +246,7 @@ function update(dt) {
       state.lives -= e.boss ? 3 : 1;
       toast('大门被撞了！剩 ' + Math.max(0, state.lives) + ' 点耐久');
       vibrate();
-      if (state.lives <= 0) { state.mode = 'over'; saveBest(); }
+      if (state.lives <= 0) { state.mode = 'over'; saveBest(); clearSave(); }
     }
   });
   state.enemies = state.enemies.filter(e => !e.dead);
@@ -291,6 +342,7 @@ function draw() {
     ctx.fillRect(sx, sy, 2, 2);
   }
   text('🌙', W - 34, 34, 30);
+  text('进度自动保存', W - 58, 26, 11, '#9aa3c7', 'right');
 
   // HUD
   text('夜守小镇', 14, 26, 19, '#ffe9b8', 'left');
@@ -369,7 +421,8 @@ function draw() {
     '花星币召唤守卫',
     '拖动两个同类同级守卫，合成升级（最高 5 级）',
     '守住大门，别让夜里的小怪冲进来',
-    '每 5 波有一只月亮怪 Boss', '',
+    '每 5 波有一只月亮怪 Boss',
+    '进度会自动保存，退出回来接着玩', '',
     state.best.wave ? '最高纪录：第 ' + state.best.wave + ' 波 · ' + state.best.score + ' 分' : '',
     '', '👉 点任意处开始',
   ]);
@@ -401,8 +454,8 @@ function overlay(lines) {
 
 // ---------- 触摸 ----------
 function onTap(x, y) {
-  if (state.mode === 'menu') { state.mode = 'playing'; summon(); summon(); toast('拖动同类守卫可以合成'); return; }
-  if (state.mode === 'over') { const best = state.best; reset(); state.best = best; state.mode = 'playing'; summon(); summon(); return; }
+  if (state.mode === 'menu') { state.mode = 'playing'; summon(); summon(); toast('拖动同类守卫可以合成'); saveProgress(); return; }
+  if (state.mode === 'over') { const best = state.best; clearSave(); reset(); state.best = best; state.mode = 'playing'; summon(); summon(); saveProgress(); return; }
   // 右上角暂停/倍速
   if (y < HUD_H && x > W - 110) {
     if (x > W - 55) state.speed = state.speed === 1 ? 2 : 1;
@@ -440,7 +493,7 @@ wx.onTouchEnd(e => {
   if (to < 0 || to === drag.from) return;
   const a = state.grid[drag.from], b = state.grid[to];
   if (!a) return;
-  if (!b) { state.grid[to] = a; state.grid[drag.from] = null; return; }
+  if (!b) { state.grid[to] = a; state.grid[drag.from] = null; saveProgress(); return; }
   if (a.type === b.type && a.level === b.level) {
     if (a.level >= 5) { toast('已经最高 5 级啦'); return; }
     b.level++; b.cd = 0;
@@ -453,6 +506,7 @@ wx.onTouchEnd(e => {
   } else {
     state.grid[to] = a; state.grid[drag.from] = b; // 交换位置
   }
+  saveProgress();
 });
 
 // ---------- 主循环 ----------
