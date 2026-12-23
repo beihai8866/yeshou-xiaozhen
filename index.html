@@ -1,0 +1,469 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>夜守小镇</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#0b1026}canvas{display:block;width:100vw;height:100vh;touch-action:none}</style></head><body><canvas id="c"></canvas><script>
+const wx={
+ createCanvas:()=>document.getElementById('c'),
+ getSystemInfoSync:()=>({windowWidth:innerWidth,windowHeight:innerHeight,pixelRatio:devicePixelRatio||1}),
+ getStorageSync:k=>{try{return JSON.parse(localStorage.getItem(k))}catch(e){return null}},
+ setStorageSync:(k,v)=>localStorage.setItem(k,JSON.stringify(v)),
+ vibrateShort:()=>navigator.vibrate&&navigator.vibrate(20),
+ onTouchStart:f=>addEventListener('touchstart',e=>f({touches:[...e.touches].map(t=>({clientX:t.clientX,clientY:t.clientY}))}),{passive:false}),
+ onTouchMove:f=>addEventListener('touchmove',e=>{e.preventDefault();f({touches:[...e.touches].map(t=>({clientX:t.clientX,clientY:t.clientY}))})},{passive:false}),
+ onTouchEnd:f=>addEventListener('touchend',e=>f({changedTouches:[...e.changedTouches].map(t=>({clientX:t.clientX,clientY:t.clientY}))})),
+};
+addEventListener('mousedown',e=>dispatchEvent(new TouchEvent('touchstart',{touches:[new Touch({identifier:0,target:document.body,clientX:e.clientX,clientY:e.clientY})]})));
+
+// 夜守小镇 · 微信小游戏版（Canvas2D，单机，无登录/无支付/无广告/不收集个人信息）
+// 玩法：花星币召唤守卫，拖动两个同类同级守卫合成升级，守卫自动攻击沿 5 条路进攻的夜里小怪。
+const canvas = wx.createCanvas();
+const ctx = canvas.getContext('2d');
+const sys = wx.getSystemInfoSync();
+const W = sys.windowWidth;
+const H = sys.windowHeight;
+const DPR = Math.min(sys.pixelRatio || 1, 2);
+canvas.width = W * DPR;
+canvas.height = H * DPR;
+ctx.scale(DPR, DPR);
+
+// ---------- 布局 ----------
+const HUD_H = 64;
+const GATE_Y = Math.floor(H * 0.56);          // 小镇大门线，怪走到这里扣命
+const GRID_COLS = 5, GRID_ROWS = 3;
+const GRID_X = 14, GRID_W = W - 28;
+const CELL = GRID_W / GRID_COLS;
+const GRID_Y = GATE_Y + 12;
+const BTN_Y = GRID_Y + CELL * GRID_ROWS + 12;
+const BTN_H = Math.min(64, Math.max(48, H - BTN_Y - 16));
+const laneX = c => GRID_X + CELL * c + CELL / 2;
+
+// ---------- 数据 ----------
+const TYPES = [
+  { key: 'lantern', name: '灯笼精灵', icon: '🏮', color: '#ffb84d', dmg: 10, rate: 0.9, range: 999 },
+  { key: 'cat',     name: '小猫守卫', icon: '🐱', color: '#ffd9ec', dmg: 6,  rate: 0.45, range: 999 },
+  { key: 'ice',     name: '冰灯精灵', icon: '❄️', color: '#a8e6ff', dmg: 5,  rate: 1.0, range: 999, slow: 0.45 },
+  { key: 'fire',    name: '火灯精灵', icon: '🔥', color: '#ff9a7a', dmg: 16, rate: 1.5, range: 999, splash: 46 },
+];
+const ENEMIES = [
+  { icon: '👻', hp: 1.0, speed: 26, reward: 6 },
+  { icon: '🦇', hp: 0.7, speed: 42, reward: 7 },
+  { icon: '🎃', hp: 1.8, speed: 20, reward: 10 },
+  { icon: '🕷️', hp: 1.2, speed: 32, reward: 9 },
+];
+
+let state;
+function reset() {
+  state = {
+    mode: 'menu', // menu | playing | over
+    coins: 60, lives: 10, wave: 0, score: 0,
+    summonCost: 20, summonCount: 0,
+    grid: new Array(GRID_COLS * GRID_ROWS).fill(null), // {type, level, cd}
+    enemies: [], bullets: [], particles: [], floaters: [],
+    spawning: 0, spawnTimer: 0, waveActive: false, autoWave: true,
+    speed: 1, paused: false, freezeUntil: 0,
+    skillClearCd: 0, skillFreezeCd: 0,
+    drag: null, // {from, x, y}
+    toast: '', toastUntil: 0,
+    time: 0,
+    best: loadBest(),
+  };
+}
+function loadBest() {
+  try { return wx.getStorageSync('yeshou_best') || { wave: 0, score: 0 }; }
+  catch (e) { return { wave: 0, score: 0 }; }
+}
+function saveBest() {
+  if (state.wave > state.best.wave || state.score > state.best.score) {
+    state.best = { wave: Math.max(state.best.wave, state.wave), score: Math.max(state.best.score, state.score) };
+    try { wx.setStorageSync('yeshou_best', state.best); } catch (e) {}
+  }
+}
+reset();
+
+function toast(msg) { state.toast = msg; state.toastUntil = state.time + 1.6; }
+function cellCenter(i) {
+  const c = i % GRID_COLS, r = Math.floor(i / GRID_COLS);
+  return { x: laneX(c), y: GRID_Y + CELL * r + CELL / 2, c, r };
+}
+function cellAt(x, y) {
+  if (x < GRID_X || x >= GRID_X + GRID_W || y < GRID_Y || y >= GRID_Y + CELL * GRID_ROWS) return -1;
+  const c = Math.floor((x - GRID_X) / CELL), r = Math.floor((y - GRID_Y) / CELL);
+  return r * GRID_COLS + c;
+}
+
+// ---------- 玩法 ----------
+function summon() {
+  if (state.coins < state.summonCost) { toast('星币不够啦'); return; }
+  const empty = state.grid.map((g, i) => g ? -1 : i).filter(i => i >= 0);
+  if (!empty.length) { toast('格子满了，先合成升级'); return; }
+  state.coins -= state.summonCost;
+  state.summonCount++;
+  state.summonCost = 20 + state.summonCount * 4;
+  const idx = empty[Math.floor(Math.random() * empty.length)];
+  const type = Math.floor(Math.random() * TYPES.length);
+  state.grid[idx] = { type, level: 1, cd: 0 };
+  const p = cellCenter(idx);
+  burst(p.x, p.y, TYPES[type].color, 10);
+  floater(p.x, p.y - CELL / 2, TYPES[type].name);
+  vibrate();
+}
+function startWave() {
+  if (state.waveActive || state.mode !== 'playing') return;
+  state.wave++;
+  state.waveActive = true;
+  state.spawning = 6 + state.wave * 2;
+  state.spawnTimer = 0;
+  toast(state.wave % 5 === 0 ? '🌙 Boss 来了！' : '第 ' + state.wave + ' 波');
+}
+function spawnEnemy() {
+  const boss = state.wave % 5 === 0 && state.spawning === 1;
+  const base = ENEMIES[Math.floor(Math.random() * Math.min(ENEMIES.length, 1 + Math.ceil(state.wave / 2)))];
+  const hpMul = Math.pow(1.22, state.wave - 1);
+  const hp = Math.round((boss ? 900 : 42) * base.hp * hpMul);
+  state.enemies.push({
+    col: Math.floor(Math.random() * GRID_COLS),
+    y: HUD_H + 6, hp, maxHp: hp,
+    speed: boss ? 13 : base.speed * (0.9 + Math.random() * 0.25),
+    icon: boss ? '🌙' : base.icon,
+    reward: boss ? 120 : base.reward + Math.floor(state.wave / 3),
+    slowUntil: 0, boss, wobble: Math.random() * 6.28,
+  });
+}
+function damage(e, dmg, slow) {
+  e.hp -= dmg;
+  if (slow) e.slowUntil = Math.max(e.slowUntil, state.time + 1.2);
+  if (e.hp <= 0 && !e.dead) {
+    e.dead = true;
+    state.coins += e.reward;
+    state.score += e.boss ? 500 : 20 + state.wave * 2;
+    burst(laneX(e.col), e.y, e.boss ? '#ffe98a' : '#c9b8ff', e.boss ? 30 : 8);
+    floater(laneX(e.col), e.y - 18, '+' + e.reward + '⭐');
+    if (e.boss) toast('Boss 打跑啦！');
+  }
+}
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * 6.28, s = 30 + Math.random() * 90;
+    state.particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 30, life: 0.55, color });
+  }
+}
+function floater(x, y, text) { state.floaters.push({ x, y, text, life: 1 }); }
+function vibrate() { try { wx.vibrateShort({ type: 'light' }); } catch (e) {} }
+
+function useClearSkill() {
+  if (state.skillClearCd > 0 || !state.enemies.length) return;
+  state.skillClearCd = 30;
+  const dmg = 120 + state.wave * 45;
+  state.enemies.slice().forEach(e => damage(e, dmg));
+  for (let c = 0; c < GRID_COLS; c++) burst(laneX(c), GATE_Y / 2, '#ffd76a', 14);
+  toast('🏮 灯火齐明！');
+  vibrate();
+}
+function useFreezeSkill() {
+  if (state.skillFreezeCd > 0 || !state.enemies.length) return;
+  state.skillFreezeCd = 25;
+  state.freezeUntil = state.time + 3;
+  toast('❄️ 寒月冰封！');
+  vibrate();
+}
+
+// ---------- 更新 ----------
+function update(dt) {
+  if (state.mode !== 'playing' || state.paused) return;
+  dt *= state.speed;
+  state.time += dt;
+  state.skillClearCd = Math.max(0, state.skillClearCd - dt);
+  state.skillFreezeCd = Math.max(0, state.skillFreezeCd - dt);
+
+  if (state.waveActive && state.spawning > 0) {
+    state.spawnTimer -= dt;
+    if (state.spawnTimer <= 0) { spawnEnemy(); state.spawning--; state.spawnTimer = 0.85; }
+  }
+  if (state.waveActive && state.spawning === 0 && state.enemies.length === 0) {
+    state.waveActive = false;
+    const bonus = 25 + state.wave * 5;
+    state.coins += bonus;
+    toast('守住啦！奖励 ' + bonus + '⭐');
+    saveBest();
+    if (state.autoWave) setTimeoutSafe(startWave, 900);
+  }
+
+  const frozen = state.time < state.freezeUntil;
+  state.enemies.forEach(e => {
+    if (frozen) return;
+    const slow = state.time < e.slowUntil ? 0.55 : 1;
+    e.y += e.speed * slow * dt;
+    if (e.y >= GATE_Y - 8 && !e.dead) {
+      e.dead = true; e.leaked = true;
+      state.lives -= e.boss ? 3 : 1;
+      toast('大门被撞了！剩 ' + Math.max(0, state.lives) + ' 点耐久');
+      vibrate();
+      if (state.lives <= 0) { state.mode = 'over'; saveBest(); }
+    }
+  });
+  state.enemies = state.enemies.filter(e => !e.dead);
+
+  // 守卫攻击：优先打自己这一列最靠前的怪，没有就打全场最靠前的
+  state.grid.forEach((g, i) => {
+    if (!g) return;
+    g.cd -= dt;
+    if (g.cd > 0 || !state.enemies.length) return;
+    const p = cellCenter(i);
+    let target = null;
+    state.enemies.forEach(e => {
+      const score = e.y + (e.col === p.c ? 10000 : 0);
+      if (!target || score > target.score) target = { e, score };
+    });
+    if (!target) return;
+    const t = TYPES[g.type];
+    g.cd = t.rate;
+    state.bullets.push({
+      x: p.x, y: p.y - CELL / 2, target: target.e,
+      dmg: t.dmg * Math.pow(2.1, g.level - 1),
+      slow: t.slow, splash: t.splash, color: t.color, speed: 460,
+    });
+  });
+
+  state.bullets = state.bullets.filter(b => {
+    if (!b.target || b.target.dead) return false;
+    const tx = laneX(b.target.col), ty = b.target.y;
+    const dx = tx - b.x, dy = ty - b.y, d = Math.hypot(dx, dy);
+    if (d < 16) {
+      if (b.splash) {
+        state.enemies.slice().forEach(e => {
+          if (Math.hypot(laneX(e.col) - tx, e.y - ty) <= b.splash) damage(e, b.dmg, b.slow);
+        });
+        burst(tx, ty, b.color, 10);
+      } else damage(b.target, b.dmg, b.slow);
+      return false;
+    }
+    b.x += dx / d * b.speed * dt;
+    b.y += dy / d * b.speed * dt;
+    return true;
+  });
+  state.enemies = state.enemies.filter(e => !e.dead);
+
+  state.particles = state.particles.filter(p => {
+    p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 160 * dt;
+    return p.life > 0;
+  });
+  state.floaters = state.floaters.filter(f => { f.life -= dt; f.y -= 34 * dt; return f.life > 0; });
+}
+let waveTimer = null;
+function setTimeoutSafe(fn, ms) {
+  if (waveTimer) clearTimeout(waveTimer);
+  waveTimer = setTimeout(() => { waveTimer = null; fn(); }, ms / state.speed);
+}
+
+// ---------- 绘制 ----------
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function text(str, x, y, size, color, align) {
+  ctx.fillStyle = color || '#fff';
+  ctx.font = 'bold ' + size + 'px sans-serif';
+  ctx.textAlign = align || 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(str, x, y);
+}
+const BUTTONS = [
+  { id: 'summon', label: () => '召唤 ⭐' + state.summonCost },
+  { id: 'wave', label: () => state.waveActive ? '守卫中…' : '开始第' + (state.wave + 1) + '波' },
+  { id: 'clear', label: () => state.skillClearCd > 0 ? '🏮 ' + Math.ceil(state.skillClearCd) : '🏮 灯火齐明' },
+  { id: 'freeze', label: () => state.skillFreezeCd > 0 ? '❄️ ' + Math.ceil(state.skillFreezeCd) : '❄️ 寒月冰封' },
+];
+function buttonRect(i) {
+  const gap = 8, w = (W - 28 - gap * 3) / 4;
+  return { x: 14 + i * (w + gap), y: BTN_Y, w, h: BTN_H };
+}
+
+function draw() {
+  // 夜空背景
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#141b3d'); grad.addColorStop(0.6, '#232a55'); grad.addColorStop(1, '#2e2a4a');
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  for (let i = 0; i < 40; i++) {
+    const sx = (i * 97.3) % W, sy = (i * 61.7) % (GATE_Y - 30);
+    ctx.fillRect(sx, sy, 2, 2);
+  }
+  text('🌙', W - 34, 34, 30);
+
+  // HUD
+  text('夜守小镇', 14, 26, 19, '#ffe9b8', 'left');
+  text('⭐ ' + state.coins + '   🏠 ' + Math.max(0, state.lives) + '   第 ' + state.wave + ' 波   分 ' + state.score,
+    14, 50, 14, '#dfe6ff', 'left');
+  text((state.paused ? '▶ 继续' : '⏸') + '  ' + state.speed + 'x', W - 14, 50, 14, '#dfe6ff', 'right');
+
+  // 5 条石板路
+  for (let c = 0; c < GRID_COLS; c++) {
+    ctx.fillStyle = c % 2 ? 'rgba(255,255,255,0.045)' : 'rgba(255,255,255,0.09)';
+    ctx.fillRect(GRID_X + CELL * c + 2, HUD_H, CELL - 4, GATE_Y - HUD_H);
+  }
+  // 大门
+  ctx.fillStyle = '#8a5a33'; ctx.fillRect(8, GATE_Y - 6, W - 16, 10);
+  text('🏮 小 镇 大 门 🏮', W / 2, GATE_Y + 1, 12, '#ffe9b8');
+
+  // 敌人
+  const frozen = state.time < state.freezeUntil;
+  state.enemies.forEach(e => {
+    const x = laneX(e.col) + Math.sin(state.time * 3 + e.wobble) * 4;
+    text(e.icon, x, e.y, e.boss ? 46 : 32);
+    if (frozen || state.time < e.slowUntil) text('❄️', x + 16, e.y - 14, 14);
+    const bw = e.boss ? 52 : 38;
+    ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(x - bw / 2, e.y - (e.boss ? 34 : 26), bw, 5);
+    ctx.fillStyle = e.boss ? '#ffcf4d' : '#7ee08a';
+    ctx.fillRect(x - bw / 2, e.y - (e.boss ? 34 : 26), bw * Math.max(0, e.hp / e.maxHp), 5);
+  });
+
+  // 格子与守卫
+  for (let i = 0; i < GRID_COLS * GRID_ROWS; i++) {
+    const p = cellCenter(i);
+    const g = state.grid[i];
+    const draggingThis = state.drag && state.drag.from === i;
+    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    roundRect(p.x - CELL / 2 + 3, p.y - CELL / 2 + 3, CELL - 6, CELL - 6, 12); ctx.fill();
+    if (g && !draggingThis) drawGuardian(g, p.x, p.y, 1);
+  }
+  if (state.drag) {
+    const g = state.grid[state.drag.from];
+    if (g) drawGuardian(g, state.drag.x, state.drag.y, 1.12);
+  }
+
+  // 子弹 / 粒子 / 飘字
+  state.bullets.forEach(b => {
+    ctx.fillStyle = b.color;
+    ctx.beginPath(); ctx.arc(b.x, b.y, 5, 0, 6.29); ctx.fill();
+  });
+  state.particles.forEach(p => {
+    ctx.globalAlpha = Math.max(0, p.life * 1.6);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, 6.29); ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+  state.floaters.forEach(f => text(f.text, f.x, f.y, 13, '#ffe98a'));
+
+  // 按钮
+  BUTTONS.forEach((b, i) => {
+    const r = buttonRect(i);
+    const disabled = (b.id === 'clear' && state.skillClearCd > 0) ||
+      (b.id === 'freeze' && state.skillFreezeCd > 0) ||
+      (b.id === 'wave' && state.waveActive) ||
+      (b.id === 'summon' && state.coins < state.summonCost);
+    ctx.fillStyle = disabled ? 'rgba(255,255,255,0.14)' : (b.id === 'summon' ? '#e8943a' : '#4a5aa8');
+    roundRect(r.x, r.y, r.w, r.h, 12); ctx.fill();
+    text(b.label(), r.x + r.w / 2, r.y + r.h / 2, 13, disabled ? '#9aa3c7' : '#fff');
+  });
+
+  if (state.toast && state.time < state.toastUntil) {
+    ctx.fillStyle = 'rgba(10,12,30,0.72)';
+    roundRect(W / 2 - 110, HUD_H + 10, 220, 34, 17); ctx.fill();
+    text(state.toast, W / 2, HUD_H + 27, 15, '#ffe9b8');
+  }
+
+  if (state.mode === 'menu') overlay([
+    '🏮 夜守小镇', '',
+    '花星币召唤守卫',
+    '拖动两个同类同级守卫，合成升级（最高 5 级）',
+    '守住大门，别让夜里的小怪冲进来',
+    '每 5 波有一只月亮怪 Boss', '',
+    state.best.wave ? '最高纪录：第 ' + state.best.wave + ' 波 · ' + state.best.score + ' 分' : '',
+    '', '👉 点任意处开始',
+  ]);
+  if (state.mode === 'over') overlay([
+    '🌙 小镇今晚守到这里', '',
+    '坚持到第 ' + state.wave + ' 波',
+    '得分 ' + state.score,
+    '最高纪录：第 ' + state.best.wave + ' 波 · ' + state.best.score + ' 分',
+    '', '👉 点任意处再来一局',
+  ]);
+  if (state.paused && state.mode === 'playing') overlay(['⏸ 已暂停', '', '点右上角继续']);
+}
+function drawGuardian(g, x, y, scale) {
+  const t = TYPES[g.type];
+  ctx.fillStyle = t.color;
+  ctx.beginPath(); ctx.arc(x, y, CELL * 0.36 * scale, 0, 6.29); ctx.fill();
+  text(t.icon, x, y - 2, CELL * 0.44 * scale);
+  // 等级星
+  text('★'.repeat(g.level), x, y + CELL * 0.34, 10, '#ffe14d');
+}
+function overlay(lines) {
+  ctx.fillStyle = 'rgba(8,10,26,0.78)'; ctx.fillRect(0, 0, W, H);
+  let y = H / 2 - lines.length * 17;
+  lines.forEach((line, i) => {
+    if (line) text(line, W / 2, y, i === 0 ? 30 : 16, i === 0 ? '#ffe9b8' : '#eef1ff');
+    y += i === 0 ? 48 : 34;
+  });
+}
+
+// ---------- 触摸 ----------
+function onTap(x, y) {
+  if (state.mode === 'menu') { state.mode = 'playing'; summon(); summon(); toast('拖动同类守卫可以合成'); return; }
+  if (state.mode === 'over') { const best = state.best; reset(); state.best = best; state.mode = 'playing'; summon(); summon(); return; }
+  // 右上角暂停/倍速
+  if (y < HUD_H && x > W - 110) {
+    if (x > W - 55) state.speed = state.speed === 1 ? 2 : 1;
+    else state.paused = !state.paused;
+    return;
+  }
+  for (let i = 0; i < BUTTONS.length; i++) {
+    const r = buttonRect(i);
+    if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
+      const id = BUTTONS[i].id;
+      if (id === 'summon') summon();
+      else if (id === 'wave') startWave();
+      else if (id === 'clear') useClearSkill();
+      else if (id === 'freeze') useFreezeSkill();
+      return;
+    }
+  }
+}
+wx.onTouchStart(e => {
+  const t = e.touches[0];
+  const idx = state.mode === 'playing' ? cellAt(t.clientX, t.clientY) : -1;
+  if (idx >= 0 && state.grid[idx]) state.drag = { from: idx, x: t.clientX, y: t.clientY, moved: false };
+  else onTap(t.clientX, t.clientY);
+});
+wx.onTouchMove(e => {
+  if (!state.drag) return;
+  const t = e.touches[0];
+  state.drag.x = t.clientX; state.drag.y = t.clientY; state.drag.moved = true;
+});
+wx.onTouchEnd(e => {
+  if (!state.drag) return;
+  const drag = state.drag; state.drag = null;
+  if (!drag.moved) return;
+  const to = cellAt(drag.x, drag.y);
+  if (to < 0 || to === drag.from) return;
+  const a = state.grid[drag.from], b = state.grid[to];
+  if (!a) return;
+  if (!b) { state.grid[to] = a; state.grid[drag.from] = null; return; }
+  if (a.type === b.type && a.level === b.level) {
+    if (a.level >= 5) { toast('已经最高 5 级啦'); return; }
+    b.level++; b.cd = 0;
+    state.grid[drag.from] = null;
+    const p = cellCenter(to);
+    burst(p.x, p.y, TYPES[b.type].color, 16);
+    floater(p.x, p.y - CELL / 2, TYPES[b.type].name + ' Lv' + b.level);
+    state.score += b.level * 30;
+    vibrate();
+  } else {
+    state.grid[to] = a; state.grid[drag.from] = b; // 交换位置
+  }
+});
+
+// ---------- 主循环 ----------
+let last = Date.now();
+function frame() {
+  const now = Date.now();
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script></body></html>
